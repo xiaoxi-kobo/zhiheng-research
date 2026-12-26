@@ -56,7 +56,7 @@ AMBIGUOUS_TICKERS = frozenset((
 FULL_NAMES = {
     'BTC': ['Bitcoin', 'Bitcoins', 'Bitcoinist', 'Bitcoin Magazine', 'Bitcoin News',
             'MicroStrategy', 'Satoshi-era', 'Satoshi', 'IBIT', 'FBTC', 'WBTC', 'cbBTC', '比特币'],
-    'ETH': ['Ethereum', 'Ether', 'Etherscan', 'Vitalik Buterin', 'Vitalik',
+    'ETH': ['Ethereum', 'Ether', 'Etherscan', 'Ethereum Foundation', 'Vitalik Buterin', 'Vitalik',
             'ETHA', 'stETH', 'rETH', 'ETH2', '以太坊'],
     'SOL': ['Solana', 'SolanaFloor', 'Pump.fun', '索拉纳'],
     'XRP': ['Ripple', 'XRPL', 'Brad Garlinghouse', 'Garlinghouse', '瑞波币'],
@@ -77,6 +77,8 @@ FULL_NAMES = {
 GENERIC_ENTITY_MAP = {
     'Binance': 'MajorExchange',
     'BSC': 'MajorChain',
+    'Coinbase': 'MajorBroker',
+    'Tether': 'MajorStablecoin',
 }
 
 # 禁止生成的英文高频 4 字母碰撞词
@@ -251,12 +253,15 @@ def _build_single_pass_rewriter(mapping: dict[str, str]):
                     add_ci(f"{full}'s", f"{code}'s")
             else:
                 cjk_map[full] = code
-        # 3) 短代码本身：易碰撞英文词仅匹配全大写或带 $ 前缀
+        # 3) 短代码本身：易碰撞英文词仅匹配全大写或带 $ 前缀（特例：Sui 首字母大写明确指公链）
         if base.upper() in AMBIGUOUS_TICKERS:
             cs_map[base.upper()] = code
             cs_map['$' + base.upper()] = '$' + code
             cs_map['$' + base.lower()] = '$' + code
             cs_map['$' + base.capitalize()] = '$' + code
+            if base.upper() == 'SUI':
+                cs_map['Sui'] = code
+                cs_map["Sui's"] = f"{code}'s"
         else:
             add_ci(base, code)
             add_ci('$' + base, '$' + code)
@@ -367,6 +372,40 @@ def normalize_strict_series(closes, qvol=None, *, seed=7):
             q_scale = target_q / med_q if med_q > 0 else 1.0
             new_qvol[sym] = {d: round(float(v) * q_scale, 2) for d, v in qs.items()}
     return new_closes, new_qvol
+
+
+_STRICT_MONTH = (
+    r'(?:January|February|March|April|May|June|July|August|September|October|November|December|'
+    r'Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sep\.?|Sept\.?|Oct\.?|Nov\.?|Dec\.?)'
+)
+_STRICT_DATE_RE = re.compile(
+    rf'(?:\b{_STRICT_MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,\s*\d{{4}})?\b'
+    rf'|\b\d{{1,2}}(?:st|nd|rd|th)?\s+{_STRICT_MONTH}(?:\s+\d{{4}})?\b'
+    rf'|\b{_STRICT_MONTH}\s+20[0-3]\d\b)',
+    re.I,
+)
+_STRICT_YEAR_RE = re.compile(r'\b(?:19\d{2}|20[0-3]\d)\b')
+_STRICT_PRICE_RE = re.compile(r'\$\s*\d+(?:,\d{3})*(?:\.\d+)?(?:\s*[kKmMbBtT]\b)?')
+_STRICT_ALIAS_DOMAIN_RE = re.compile(r'\b[A-Z0-9]{4}\.(?:org|io|com|net|xyz|finance|network)\b')
+
+
+def strict_sanitize_text(text: str) -> str:
+    """强隔离模式下掩码新闻/帖子正文中的真实年份、月日、绝对美元价格锚与别名域名指纹。"""
+    s = text or ''
+    if not s:
+        return s
+    s = _STRICT_ALIAS_DOMAIN_RE.sub('[DOMAIN]', s)
+    s = _STRICT_DATE_RE.sub('[DATE]', s)
+    s = _STRICT_YEAR_RE.sub('[YEAR]', s)
+    s = _STRICT_PRICE_RE.sub('[PRICE]', s)
+    return s
+
+
+def sanitize_strict_texts(news_rows, reddit_rows=()):
+    """批量对新闻与 Reddit 标题执行 strict_anon 正文脱敏（返回浅拷贝新列表，不改动入参）。"""
+    out_news = [dict(r, title=strict_sanitize_text(r.get('title', ''))) for r in (news_rows or [])]
+    out_reddit = [dict(r, title=strict_sanitize_text(r.get('title', ''))) for r in (reddit_rows or [])]
+    return out_news, out_reddit
 
 
 def _day_str(day_int):

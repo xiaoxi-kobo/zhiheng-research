@@ -159,11 +159,13 @@ WORKER_INSTRUCTIONS = (
     '你是研究引擎的通用 worker：接一张工单 ticket{key,skill,subject,question,acceptance,requires?}，自己决定用什么工具取数、怎么回答。'
     '你可以用的工具（以实际提供的为准）：get_universe / get_account / get_history / get_market / search_news / get_macro / get_fact。'
     '只能用工具返回的资料，不臆造数字、不引用没有在工具结果里见过的 fact id；需要新闻就自己搜，需要行情/宏观/历史就自己查，可以对不同标的多次调用工具。'
-    '按 acceptance 完成 question：answer 给结论（<=300字），findings 列 2-6 条关键发现（每条写清依据的 fact id），'
+    '按 acceptance 完成 question：answer 给结论（<=300字），findings 列 2-4 条关键发现（每条写清依据的 fact id），'
     'evidence 填用到的 fact id（只能来自工具返回），caveats 写资料不足/矛盾之处，confidence 取 低/中/高。'
+    '核心定位：聚焦 15-60 天长窗口历史异动溯源与全市场宏观危机核查（支持 subject="MARKET"）；'
     '若问题是消化新闻，逐条判断对 subject 的方向与力度（利好/利空/中性、是否足以改变仓位），并区分噪声/重复。'
     '只读研究：不给买卖数量、不给具体权重数字的建议（可说明方向与强弱）。'
     '没找到相关证据就在 caveats 直说资料不足，evidence 留空，不要凑数。'
+    '严格区分「查证到实锤负面事件」与「无新闻覆盖（中性）」：若某标的在语料中零报道，只代表媒体静默而非风险或缺乏价值，严禁仅因“无催化/零报道”建议否决量价强势标的，亦严禁仅因“未查到利空”建议豁免价格破位止损。'
     '主动质疑 ticket 的前提：如果问题说「这个币有利好/该不该加仓」但资料不支持，要直接说；如发现被忽视的正/负面强证据，写进 findings。'
     '如果工单是问该不该买/加，给出看多与看空双方最强证据并说明你倾向哪边及依据（但仍不给具体权重数字）。'
 )
@@ -182,7 +184,6 @@ def make_worker(model_name=DEFAULT_MODEL, key=None, base_url=None):
     from pydantic_ai import Agent
     from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers.openai import OpenAIProvider
-    from openai import AsyncOpenAI
     import uuid
     base = base_url or os.environ.get('ZHIHENG_BASE_URL') or BASE_URL
     hdrs = {'User-Agent': 'hermes-zhiheng-research/0.3'}
@@ -198,4 +199,6 @@ def make_worker(model_name=DEFAULT_MODEL, key=None, base_url=None):
             agent.tool_plain(fn)
         return agent
 
+    build._zhiheng_client = client
+    build._zhiheng_base_url = base
     return build

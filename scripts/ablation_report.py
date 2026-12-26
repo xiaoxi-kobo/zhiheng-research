@@ -118,29 +118,44 @@ def replay(mode, universe, acct, ret7d, dec, init_cash=1000.0):
     fees = 0.0; trades = 0; equity = init_cash; broker_errors = []
     for d in days:
         prices = {k: float(v) for k, v in (acct[d].get('prices') or {}).items()}
+        stale = set(acct[d].get('stale_prices') or [])
         for ob in [x for x in pending if x['due_day'] == d]:
             carry = []
-            for o in ob['orders']:
+            sells = [o for o in ob['orders'] if o['side'] == 'sell']
+            buys = [o for o in ob['orders'] if o['side'] != 'sell']
+            for o in sells:
                 s = o['symbol']
-                if s not in prices or prices[s] <= 0:
+                if s in stale or s not in prices or prices[s] <= 0:
                     carry.append(dict(o))
                     continue
-                px = prices[s]; q = o['qty']
-                if q <= 0: continue
-                if o['side'] == 'sell':
-                    q = min(q, pos.get(s, 0.0))
-                    if q <= 0: continue
-                    f = q * px * FEE; fees += f; trades += 1
-                    cash += q * px - f
-                    pos[s] = round(pos.get(s, 0.0) - q, 8)
-                    if pos[s] <= 1e-9: pos.pop(s, None)
-                else:
-                    if q * px * (1 + FEE) > cash:
-                        q = math.floor(cash / (px * (1 + FEE)) * 1e6) / 1e6
-                    if q <= 0: continue
-                    f = q * px * FEE; fees += f; trades += 1
-                    cash -= q * px + f
-                    pos[s] = round(pos.get(s, 0.0) + q, 8)
+                px = prices[s]; q = min(float(o['qty']), pos.get(s, 0.0))
+                if q <= 0:
+                    continue
+                f = q * px * FEE; fees += f; trades += 1
+                cash += q * px - f
+                pos[s] = round(pos.get(s, 0.0) - q, 8)
+                if pos[s] <= 1e-9:
+                    pos.pop(s, None)
+            tradable_buys = []
+            for o in buys:
+                s = o['symbol']
+                if s in stale or s not in prices or prices[s] <= 0:
+                    carry.append(dict(o))
+                    continue
+                q = float(o['qty'])
+                if q > 0:
+                    tradable_buys.append((s, prices[s], q))
+            total_buy_cost = sum(q * px * (1.0 + FEE) for _, px, q in tradable_buys)
+            buy_scale = (cash / total_buy_cost) if (total_buy_cost > cash > 0) else (0.0 if cash <= 0 else 1.0)
+            for s, px, q in tradable_buys:
+                sq = math.floor(q * buy_scale * 1e6) / 1e6
+                if sq * px * (1.0 + FEE) > cash:
+                    sq = math.floor(cash / (px * (1.0 + FEE)) * 1e6) / 1e6
+                if sq <= 0:
+                    continue
+                f = sq * px * FEE; fees += f; trades += 1
+                cash -= sq * px + f
+                pos[s] = round(pos.get(s, 0.0) + sq, 8)
             pending.remove(ob)
             if carry:
                 pending.append(dict(due_day=d + 1, orders=carry))
@@ -163,17 +178,32 @@ def replay(mode, universe, acct, ret7d, dec, init_cash=1000.0):
 
 
 def build_report(run_dir):
-    universe, acct, ret7d, dec, init_cash = load_run(Path(run_dir))
+    rdir = Path(run_dir)
+    universe, acct, ret7d, dec, init_cash = load_run(rdir)
     out = {m: replay(m, universe, acct, ret7d, dec, init_cash) for m in ('ai', 'ai_eq', 'rank_eq')}
     # 统一正向口径：正值表示 AI 优于对照基线（ai - eq、ai_eq - rank_eq），同时保留 equal_minus_ai 便于对照旧日志
     ai_minus_eq = round(out['ai']['final'] - out['ai_eq']['final'], 2)
+    extra = {}
+    ov_p = rdir / 'overlay_audit.jsonl'
+    if ov_p.exists():
+        mod_counts: dict[str, int] = {}
+        for line in ov_p.read_text(encoding='utf-8').splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            for m in (rec.get('modifications') or []):
+                mod_counts[m] = mod_counts.get(m, 0) + 1
+        extra = dict(weights_source='post_overlay', overlay_mod_counts=mod_counts)
     return dict(run=str(run_dir),
                 weight_ability=dict(ai_weights=out['ai']['final'], equal_weights=out['ai_eq']['final'],
                                     diff=ai_minus_eq, ai_minus_equal=ai_minus_eq,
                                     equal_minus_ai=round(out['ai_eq']['final'] - out['ai']['final'], 2)),
                 selection_ability=dict(ai_picks=out['ai_eq']['final'], rank7_picks=out['rank_eq']['final'],
                                        diff=round(out['ai_eq']['final'] - out['rank_eq']['final'], 2)),
-                portfolios=out)
+                portfolios=out, **extra)
 
 
 def main():

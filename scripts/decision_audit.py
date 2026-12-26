@@ -60,7 +60,21 @@ def _match_plan(plans_list: list[tuple[int, dict]], dec_seq: int | None) -> dict
 
 
 def audit(run_dir: Path, eps=0.005):
-    acct, facts, plans_by_day, dec = load(run_dir)
+    rdir = Path(run_dir)
+    acct, facts, plans_by_day, dec = load(rdir)
+    # 若存在 overlay_audit.jsonl，按 as_of 关联最近一次有效 publish 的改写标签
+    ov_by_asof: dict[int, list[str]] = {}
+    ov_p = rdir / 'overlay_audit.jsonl'
+    if ov_p.exists():
+        for line in ov_p.read_text(encoding='utf-8').splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if rec.get('final_action') == 'publish' and rec.get('as_of') is not None:
+                ov_by_asof[int(rec['as_of'])] = list(rec.get('modifications') or [])
     rows = []
     for r in dec:
         if r['action'] != 'publish' or r.get('target') is None:
@@ -94,7 +108,7 @@ def audit(run_dir: Path, eps=0.005):
             own = [dict(metric=x['metric'], value=x['value'], id=x['id']) for x in ev if x.get('subject') == s]
             glob = [dict(metric=x['metric'], subject=x.get('subject'), value=x['value'], id=x['id'])
                     for x in ev if x.get('subject') != s]
-            row = dict(day=d, symbol=s, prev_weight=round(p, 4), target_weight=round(t, 4),
+            row = dict(day=d, date=r.get('date'), symbol=s, prev_weight=round(p, 4), target_weight=round(t, 4),
                        delta=round(t - p, 4), delta_usd=round((t - p) * eq, 2),
                        own_facts=own, global_facts_n=len(glob),
                        evidence_ids=list(r.get('evidence') or []),
@@ -109,6 +123,8 @@ def audit(run_dir: Path, eps=0.005):
                        cash_before=round(float(a.get('cash') or 0), 2),
                        equity=round(eq, 2),
                        plan_status=plan.get('status'), plan_selected=plan.get('selected'))
+            if a.get('as_of') is not None and int(a['as_of']) in ov_by_asof:
+                row['overlay_modifications'] = ov_by_asof[int(a['as_of'])]
             if price_missing:
                 row['price_missing'] = True
             rows.append(row)

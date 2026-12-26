@@ -12,8 +12,9 @@ _PLAN_COMPARE_KEYS = ('status', 'selected', 'ties', 'gaps', 'ranked', 'target', 
 
 
 class ResearchEngine:
-    def __init__(self, ledger, planner, readers, *, slots=3, timeout=20, context_bytes=None, lenient=False):
+    def __init__(self, ledger, planner, readers, *, slots=3, timeout=20, context_bytes=None, lenient=False, fee=0.001):
         self.lenient = bool(lenient)
+        self.fee = float(fee)
         if not set(readers) <= SKILLS or not 1 <= slots <= 16 or timeout <= 0:
             raise ValueError('invalid local reader configuration')
         if context_bytes is None:
@@ -110,7 +111,9 @@ class ResearchEngine:
                 raise ValueError('invalid ticket key')
             if j.key in keys or j.key in existing: raise ValueError('duplicate ticket')
             keys.add(j.key)
-            if j.subject not in s['cfg']['universe'] or j.skill not in self.readers or j.skill not in s['cfg']['skills']:
+            # 允许 disclosure 工单针对 'MARKET' 核查全市场宏观/系统性危机；行情/覆盖率工单仍限具体标的
+            subject_ok = (j.subject in s['cfg']['universe']) or (j.subject == 'MARKET' and j.skill == 'disclosure')
+            if not subject_ok or j.skill not in self.readers or j.skill not in s['cfg']['skills']:
                 raise ValueError('outside allowed financial capabilities')
             if not isinstance(j.requires, (list, tuple)) or len(j.requires) > 16:
                 raise ValueError('invalid ticket conditions')
@@ -166,7 +169,7 @@ class ResearchEngine:
             ctx = packet(s, self.context_bytes)
             d = await asyncio.wait_for(self.planner(ctx), self.timeout)
             # 思考期若有新事实/状态变更或 ACCOUNT 快照更新，必须判 STALE 重算
-            latest = self.log.view()
+            latest = self.log.view_readonly()
             if latest['rev'] != s['rev'] or latest['account_seq'] != s['account_seq']:
                 self.log.add('STALE', dict(base=s['rev'], account_seq=s['account_seq'])); self.changed.set()
                 self._last_decide_outcome = 'stale'
@@ -204,7 +207,7 @@ class ResearchEngine:
                     plan['evidence'] = list(d.evidence)
                     plan['rejudge_if'] = d.rejudge_if
                     if acct is not None:
-                        plan['orders'] = compute_orders(tg, acct)
+                        plan['orders'] = compute_orders(tg, acct, fee=self.fee)
                         plan['account_as_of'] = acct.get('as_of')
                     else:
                         plan['orders'] = None       # no position snapshot: research view only
@@ -219,8 +222,8 @@ class ResearchEngine:
             return True
 
     def _spawn(self):
-        s = self.log.view(); evidence = live_facts(s)
-        for k, j in s['jobs'].items():
+        s = self.log.view_readonly(); evidence = live_facts(s)
+        for k, j in list(s['jobs'].items()):
             if len(self.active) >= self.slots: break
             if j['state'] != 'queued' or not all(r in evidence for r in j['requires']): continue
             if j['skill'] not in self.readers: raise ValueError('missing configured reader')
@@ -235,20 +238,21 @@ class ResearchEngine:
         await asyncio.wait_for(self.readers[ticket['skill']](ticket, report), self.timeout)
 
     def _finish(self, k, task):
-        self.active.pop(k, None); state = self.log.view()['jobs'][k]['state']
+        self.active.pop(k, None); state = self.log.view_readonly()['jobs'][k]['state']
         err = None if task.cancelled() else task.exception()
         end = 'cancelled' if state == 'cancelling' or task.cancelled() else ('blocked' if err else 'done')
         self.log.add('STATE', dict(key=k, state=end, error_type=type(err).__name__ if err else None)); self.changed.set()
 
     async def run(self, *, rounds=32):
         if self.running: raise RuntimeError('one active run per mandate')
-        if not self.log.view()['cfg']: raise ValueError('open a mandate first')
-        if not self.readers.keys() >= set(self.log.view()['cfg']['skills']): raise ValueError('missing registered capabilities')
+        cfg_ro = self.log.view_readonly()['cfg']
+        if not cfg_ro: raise ValueError('open a mandate first')
+        if not self.readers.keys() >= set(cfg_ro['skills']): raise ValueError('missing registered capabilities')
         self.running = True; count = 0; stale_count = 0; max_stale = max(32, int(rounds) * 4)
         try:
             while True:
                 self.changed.clear(); self._spawn()
-                s = self.log.view()
+                s = self.log.view_readonly()
                 if s['handled'] < s['wake']:
                     if count >= rounds: raise RuntimeError('decision budget exhausted')
                     await self.decide()
@@ -266,7 +270,7 @@ class ResearchEngine:
             try:
                 pending = list(self.active.items())
                 for k, t in pending:
-                    st_cur = self.log.view()['jobs'].get(k, {}).get('state')
+                    st_cur = self.log.view_readonly()['jobs'].get(k, {}).get('state')
                     if st_cur == 'running':
                         self.log.add('STATE', dict(key=k, state='cancelling'))
                     t.cancel()

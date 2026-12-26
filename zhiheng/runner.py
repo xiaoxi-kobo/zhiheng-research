@@ -91,15 +91,16 @@ def _safe_raw_path(raw_dir: Path, ref: str) -> Path:
     return target
 
 
-def build_fact(obs, cfg, prev_id=None):
+def build_fact(obs, cfg, prev_id=None, *, day_label=None, ref_override=None, available_override=None):
     """Turn an adapter observation into a ledger Fact with a deterministic ID."""
-    available = int(obs['available_ms']) // (TICK_SECONDS * 1000)
-    # 沿用协议契约：ID 中的日期为可见日 available_ms 对应的 UTC 日期（见 test_simworld_label.py）
-    day = datetime.fromtimestamp(int(obs['available_ms']) / 1000, timezone.utc).strftime('%Y-%m-%d')
+    available = int(available_override) if available_override is not None else (int(obs['available_ms']) // (TICK_SECONDS * 1000))
+    # 默认沿用协议契约：ID 中的日期为可见日 available_ms 对应的 UTC 日期（见 test_simworld_label.py）；strict_anon 可传入虚拟日
+    day = str(day_label) if day_label is not None else datetime.fromtimestamp(int(obs['available_ms']) / 1000, timezone.utc).strftime('%Y-%m-%d')
     fid = f"ret{obs['window']}d:{obs['symbol']}:{day}"
+    ref = str(ref_override) if ref_override is not None else f"{obs['raw_ref']}#close"
     return Fact(
         id=fid, subject=obs['symbol'], metric=cfg['metric'], value=format(obs['value'], 'f'),
-        source=cfg['sources'][0], ref=f"{obs['raw_ref']}#close", available=available,
+        source=cfg['sources'][0], ref=ref, available=available,
         expires=available + int(cfg.get('expires_hours', 72)),
         replaces=prev_id if prev_id and prev_id != fid else None)
 

@@ -15,7 +15,7 @@ from zhiheng.simworld import load_closes, build_world, run_world
 from zhiheng.llm import make_agent, make_worker
 from zhiheng.contracts import Decision
 from zhiheng.providers import PLANNER_INSTRUCTIONS, load_prompt
-from zhiheng.strategy import StrategyOverlay
+from zhiheng.strategy import MARKET_PROFILES, QuantCoreStrategy, StrategyOverlay, resolve_profile
 
 
 def _resolve_input_path(raw: str | None) -> Path | None:
@@ -61,10 +61,23 @@ def main():
     ap.add_argument('--no-trade-zone', action='store_true', help='开启无交易死区（微小漂移自动 wait）')
     ap.add_argument('--quant-proposal', action='store_true', help='向 AI 上下文注入纯量化参考提案与持仓论点台账')
     ap.add_argument('--max-names', type=int, default=None, help='可选：限制 AI 组合最大持仓标的数量')
-    ap.add_argument('--sanitize-evidence', action='store_true', help='可选：自动清洗过期/非法 evidence ID 防止合法风控单被拒')
+    ap.add_argument('--sanitize-evidence', action='store_true',
+                    help='可选（默认关闭）：仅过滤已过期 evidence ID，绝不截断文本或伪造字段')
+    ap.add_argument('--profile', choices=sorted(MARKET_PROFILES), default='crypto_24x7',
+                    help='显式市场配置档位（默认 crypto_24x7；股/商可用 equity_5x24）')
+    ap.add_argument('--target-vol', type=float, default=None,
+                    help='可选：覆盖市场档位默认组合年化波动率上限（%%），传 0 关闭')
+    ap.add_argument('--hard-risk', action='store_true',
+                    help='可选：开启代码层硬风控（拦截停牌/死币/硬止损、总仓上限与量化外事件预算上限）')
+    ap.add_argument('--event-alpha-cap', type=float, default=0.10,
+                    help='开启 --hard-risk 时，允许量化名单外高置信事件提前建仓的总权重上限（默认 0.10）')
     ap.add_argument('--macro-lag-days', type=int, default=0, help='宏观事实延后可见天数（默认 0=旧口径；防前视可显式传 1）')
     ap.add_argument('--gnews-lag-days', type=int, default=0, help='Google News 事实延后可见天数（默认 0=旧口径；防前视可显式传 1）')
     a = ap.parse_args()
+
+    prof = resolve_profile(a.profile)
+    tv_override = ... if a.target_vol is None else (None if a.target_vol <= 0 else float(a.target_vol))
+    quant_core = QuantCoreStrategy(profile=prof, target_vol_pct=tv_override)
 
     uni = list(json.loads((ROOT / 'configs/binance-spot-7d.json').read_text(encoding='utf-8'))['universe'])
     closes = load_closes(uni)
@@ -73,8 +86,13 @@ def main():
     start = int(datetime.strptime(a.start, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()) // 86400
     start_day = start + a.days_start   # 实际起跑日，--review-every 的复核节奏以它为基准
     world, meta, closes, uni = build_world(closes, uni, scen, seed=11, strict_anon=a.strict_anon, start_day=start_day,
-                                              macro_lag_days=a.macro_lag_days, gnews_lag_days=a.gnews_lag_days)
-    meta = dict(meta, macro_lag_days=a.macro_lag_days, gnews_lag_days=a.gnews_lag_days)
+                                              macro_lag_days=a.macro_lag_days, gnews_lag_days=a.gnews_lag_days,
+                                              periods_per_year=prof.periods_per_year, vol_floor_pct=prof.vol_floor_pct)
+    effective_strict = bool(meta.get('strict_anon'))
+    meta = dict(meta, macro_lag_days=a.macro_lag_days, gnews_lag_days=a.gnews_lag_days, profile=prof.name)
+    if a.prompt == 'strategy_v2' and not a.quant_proposal:
+        print('[run_truman] 警告: --prompt strategy_v2 依赖 quant_proposal/thesis_ledger 字段，建议同时开启 --quant-proposal',
+              file=sys.stderr)
     instr = load_prompt(a.prompt) if a.prompt else PLANNER_INSTRUCTIONS
     agent = make_agent(a.model, base_url=a.base_url, instructions=instr)
     worker = None if a.no_worker else make_worker(a.model, base_url=a.base_url)
@@ -84,34 +102,51 @@ def main():
         if a.review_every and a.review_every > 1:
             tick = ctx.get('as_of') or 0
             day = tick // 24 - 1
-            if (day - start_day) % a.review_every != 0:
+            rel_idx = day if effective_strict else (day - start_day)
+            if rel_idx % a.review_every != 0:
                 return Decision('wait', f'非复核日（每 {a.review_every} 天复核一次），维持实际持仓不动')
         return (await agent.run(json.dumps(ctx, ensure_ascii=False, sort_keys=True))).output
 
-    use_overlay = (a.weight_mode != 'free') or a.no_trade_zone or a.quant_proposal or (a.max_names is not None) or a.sanitize_evidence
+    safe_tag = re.sub(r'[^A-Za-z0-9_.-]+', '_', a.out_tag or 'run').strip('._') or 'run'
+    suffix = f'{datetime.now().strftime("%Y%m%d_%H%M%S")}_{os.getpid()}_{uuid.uuid4().hex[:4]}'
+    ld = ROOT / 'runs' / f'truman_{safe_tag}_{suffix}'
+    ld.mkdir(parents=True, exist_ok=True); (ld / 'prompt.txt').write_text(instr, encoding='utf-8')
+
+    use_overlay = (
+        (a.weight_mode != 'free') or a.no_trade_zone or a.quant_proposal
+        or (a.max_names is not None) or a.sanitize_evidence or a.hard_risk
+    )
     planner = (
         StrategyOverlay(
             raw_planner,
+            quant_core=quant_core,
             inject_quant_proposal=a.quant_proposal,
             weight_mode=a.weight_mode,
             weight_band=a.weight_band,
             no_trade_zone=a.no_trade_zone,
             max_names=a.max_names,
             sanitize_evidence=a.sanitize_evidence,
+            enforce_hard_risk=a.hard_risk,
+            event_alpha_cap=a.event_alpha_cap,
+            audit_path=(ld / 'overlay_audit.jsonl'),
         )
         if use_overlay else raw_planner
     )
-
-    safe_tag = re.sub(r'[^A-Za-z0-9_.-]+', '_', a.out_tag or 'run').strip('._') or 'run'
-    suffix = f'{datetime.now().strftime("%Y%m%d_%H%M%S")}_{os.getpid()}_{uuid.uuid4().hex[:4]}'
-    ld = ROOT / 'runs' / f'truman_{safe_tag}_{suffix}'
-    ld.mkdir(parents=True, exist_ok=True); (ld / 'prompt.txt').write_text(instr, encoding='utf-8')
-    if use_overlay or a.strict_anon:
+    if use_overlay or a.strict_anon or a.profile != 'crypto_24x7':
         (ld / 'strategy_config.json').write_text(
-            json.dumps(dict(prompt=a.prompt or 'default', weight_mode=a.weight_mode, weight_band=a.weight_band,
+            json.dumps(dict(prompt=a.prompt or 'default', profile=prof.name,
+                            periods_per_year=prof.periods_per_year,
+                            weight_mode=a.weight_mode, weight_band=a.weight_band,
                             no_trade_zone=a.no_trade_zone, quant_proposal=a.quant_proposal,
                             max_names=a.max_names, sanitize_evidence=a.sanitize_evidence,
-                            strict_anon=a.strict_anon, macro_lag_days=a.macro_lag_days,
+                            enforce_hard_risk=a.hard_risk, event_alpha_cap=a.event_alpha_cap,
+                            eff_entry_min=quant_core.eff_entry_min,
+                            hold_z7d_floor=quant_core.hold_z7d_floor,
+                            hold_z7d_trend_floor=quant_core.hold_z7d_trend_floor,
+                            target_vol_pct=quant_core.target_vol_pct,
+                            strict_anon_requested=bool(a.strict_anon),
+                            strict_anon=effective_strict,
+                            macro_lag_days=a.macro_lag_days,
                             gnews_lag_days=a.gnews_lag_days),
                        ensure_ascii=False, indent=1),
             encoding='utf-8',
@@ -120,6 +155,11 @@ def main():
                                 planner=planner, timeout=420, log_dir=ld, budget=a.budget, worker=worker,
                                 init_cash=a.init_cash))
     (ld / 'interventions.json').write_text(json.dumps(meta, indent=1, ensure_ascii=False), encoding='utf-8')
+    if isinstance(planner, StrategyOverlay) and planner.audit_log and not (ld / 'overlay_audit.jsonl').exists():
+        (ld / 'overlay_audit.jsonl').write_text(
+            ''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in planner.audit_log),
+            encoding='utf-8',
+        )
     try:  # two ablations: fixed picks -> weight ability; equal weights -> selection ability (ledger-only)
         ablation_report = _load_sibling_module('ablation_report')
         rep = ablation_report.build_report(ld)

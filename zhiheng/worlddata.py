@@ -8,6 +8,7 @@
   news:    news（标题，每条挂在标题提到的币上；未命中成分币的宏观新闻挂 MARKET 用 macro_news）
 """
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -20,7 +21,7 @@ from .interventions import AMBIGUOUS_TICKERS
 
 DAY_MS = 86_400_000
 ROOT = Path(__file__).resolve().parent.parent
-_DEFAULT_DATA_DIR = ROOT.parent / 'data'
+_DEFAULT_DATA_DIR = (ROOT / 'data') if (ROOT / 'data').exists() else (ROOT.parent / 'data')
 _INIT_DATA_DIR = Path(os.environ.get('CHUMEN_DATA', str(_DEFAULT_DATA_DIR)))
 DATA_DIR = _INIT_DATA_DIR
 
@@ -111,11 +112,14 @@ class WorldData:
     def __init__(self, closes, universe, *, news_rows=(), reddit_rows=(), macro=None, chain=None,
                  fng=None, funding=None, qvol=None, aliased=False, btc_symbol='BTCUSDT',
                  macro_lag_days: int = 0, gnews_lag_days: int = 0,
-                 strict_anon: bool = False, start_day: int | None = None):
+                 strict_anon: bool = False, start_day: int | None = None,
+                 periods_per_year: int = 365, vol_floor_pct: float = 10.0):
         # aliased：币名已匿名化（不得向 AI 暴露反推真币基准）；strict_anon：启用虚拟相对日期
         self.aliased, self.btc_symbol = bool(aliased), btc_symbol
         self.strict_anon = bool(strict_anon)
         self.start_day = int(start_day) if start_day is not None else None
+        self.periods_per_year = max(1, int(periods_per_year))
+        self.vol_floor_pct = max(0.1, float(vol_floor_pct))
         self.macro_lag_days = max(0, int(macro_lag_days))
         self.gnews_lag_days = max(0, int(gnews_lag_days))
         self.closes, self.universe = closes, list(universe)
@@ -222,6 +226,10 @@ class WorldData:
         day_real = datetime.fromtimestamp(d * 86400, timezone.utc).strftime('%Y-%m-%d')
         day = self._day_label(d)
         ret7_map, ret30_map, ram7_map = {}, {}, {}
+        ret_series_map: dict[str, dict[int, float]] = {}
+        sqrt_ann = math.sqrt(self.periods_per_year)
+        # 5x24 休市市场（年交易日 < 300）适当放宽特征有效期至 120h，避免跨周末或 3 天长假过期
+        feat_exp_h = 120 if self.periods_per_year < 300 else 48
         for sym in uni:
             c = self.closes.get(sym, {})
             if d not in c:
@@ -234,65 +242,76 @@ class WorldData:
                 out.append(dict(id=f'{metric}:{subj}:{day}', subject=subj, metric=metric, value=str(value),
                                 source='world', ref=ref, available=tick, expires=tick + exp_h))
 
-            if (d - 1) in c and float(c[d - 1]) > 0:
-                add('ret1d_pct', round((px / float(c[d - 1]) - 1) * 100, 2), 48)
+            # 按实际有行情的交易日序列滑窗（7x24 下与日历日一致，且天然兼容 5x24 股市/商品休市）
+            ks = sorted(k for k in c if k <= d and float(c[k]) > 0)[-35:]
+            pxs = [float(c[k]) for k in ks]
+            if len(pxs) >= 2 and pxs[-2] > 0:
+                add('ret1d_pct', round((px / pxs[-2] - 1) * 100, 2), feat_exp_h)
             ret7_pct = None
-            if (d - 7) in c and float(c[d - 7]) > 0:
-                ret7_pct = (px / float(c[d - 7]) - 1) * 100
+            if len(pxs) >= 8 and pxs[-8] > 0:
+                ret7_pct = (px / pxs[-8] - 1) * 100
                 ret7_map[sym] = ret7_pct
             ret30_pct = None
-            if (d - 30) in c and float(c[d - 30]) > 0:
-                ret30_pct = (px / float(c[d - 30]) - 1) * 100
+            if len(pxs) >= 31 and pxs[-31] > 0:
+                ret30_pct = (px / pxs[-31] - 1) * 100
                 ret30_map[sym] = ret30_pct
-                add('ret30d_pct', round(ret30_pct, 2), 48)
-            # vol30_pct 与 dd30_pct 独立于 d-30 单日是否存在，避免单日停牌导致全部 30d 衍生指标归零
+                add('ret30d_pct', round(ret30_pct, 2), feat_exp_h)
+            # vol30_pct 与 dd30_pct 基于最近 30 个交易日收益/价格计算，并按日期键留存供相关性精准对齐
             vol30_pct = None
-            rets = [float(c[d - i]) / float(c[d - i - 1]) - 1 for i in range(30)
-                    if (d - i) in c and (d - i - 1) in c and float(c[d - i - 1]) > 0]
+            day_rets = {
+                ks[i]: pxs[i] / pxs[i - 1] - 1
+                for i in range(max(1, len(pxs) - 30), len(pxs))
+                if pxs[i - 1] > 0
+            }
+            rets = list(day_rets.values())
             if len(rets) >= 20:
-                vol30_pct = round(st.pstdev(rets) * 100 * (365 ** 0.5), 1)
-                add('vol30_pct', vol30_pct, 48)
+                ret_series_map[sym] = day_rets
+                vol30_pct = round(st.pstdev(rets) * 100 * sqrt_ann, 1)
+                add('vol30_pct', vol30_pct, feat_exp_h)
             dd30_pct = None
-            win_px = [float(c[d - i]) for i in range(30) if (d - i) in c and float(c[d - i]) > 0]
+            win_px = pxs[-30:]
             if len(win_px) >= 2:
                 hi = max(win_px)
                 if hi > 0:
                     dd30_pct = round((px / hi - 1) * 100, 2)
-                    add('dd30_pct', dd30_pct, 48)
-            # 市场无关的标准化量价特征：风险调整动量、路径效率、波动率归一化回撤、相对放量
+                    add('dd30_pct', dd30_pct, feat_exp_h)
+            # 市场无关的标准化量价特征：使用 Profile 贯通的 vol_floor_pct，避免低波资产被硬编码 10% 钝化
             if vol30_pct is not None:
-                denom_vol = max(vol30_pct, 10.0)
+                denom_vol = max(vol30_pct, self.vol_floor_pct)
                 if ret7_pct is not None:
                     r7 = round(ret7_pct / denom_vol, 3)
                     ram7_map[sym] = r7
-                    add('ram7', r7, 48)
+                    add('ram7', r7, feat_exp_h)
                 if ret30_pct is not None:
-                    add('ram30', round(ret30_pct / denom_vol, 3), 48)
+                    add('ram30', round(ret30_pct / denom_vol, 3), feat_exp_h)
                 if dd30_pct is not None:
-                    daily_vol = max(vol30_pct / (365 ** 0.5), 0.5)
-                    add('dd30_z', round(dd30_pct / daily_vol, 2), 48)
-            if all((d - i) in c for i in range(15)):
-                net = px - float(c[d - 14])
-                path = sum(abs(float(c[d - i]) - float(c[d - i - 1])) for i in range(14))
-                add('eff14', round(net / path, 3) if path > 0 else 0.0, 48)
+                    daily_vol = max(vol30_pct / sqrt_ann, self.vol_floor_pct / sqrt_ann)
+                    add('dd30_z', round(dd30_pct / daily_vol, 2), feat_exp_h)
+            if len(pxs) >= 15:
+                lpx = [math.log(x) for x in pxs[-15:]]
+                net = lpx[-1] - lpx[0]
+                path = sum(abs(lpx[i] - lpx[i - 1]) for i in range(1, 15))
+                add('eff14', round(net / path, 3) if path > 0 else 0.0, feat_exp_h)
             qs = self.qvol.get(sym, {})
             q = qs.get(d)
             if q is not None:
                 # 即使成交额为 0.0 也必须显式产出，避免死币因缺失 qv24_musd 绕过流动性过滤
-                add('qv24_musd', round(float(q) / 1e6, 1), 48)
-            q30 = [qs[d - i] for i in range(30) if (d - i) in qs and qs[d - i] > 0]
-            q7 = [qs[d - i] for i in range(7) if (d - i) in qs and qs[d - i] > 0]
-            if len(q30) >= 20 and len(q7) >= 5:
+                add('qv24_musd', round(float(q) / 1e6, 1), feat_exp_h)
+            q_ks = [k for k in ks if k in qs and float(qs[k]) > 0]
+            q30 = [float(qs[k]) for k in q_ks[-30:]]
+            # 分子按最近 7 个交易日统计（零/缺成交计 0.0），防止死币连续零成交却仍报 qv_ratio≈1.0
+            q7_win = [max(0.0, float(qs.get(k, 0.0) or 0.0)) for k in ks[-7:]]
+            if len(q30) >= 20 and len(q7_win) >= 5:
                 avg30 = sum(q30) / len(q30)
                 if avg30 > 0:
-                    add('qv_ratio', round((sum(q7) / len(q7)) / avg30, 2), 48)
+                    add('qv_ratio', round((sum(q7_win) / len(q7_win)) / avg30, 2), feat_exp_h)
             # 仅非匿名模式下输出单币资金费率（匿名模式下全池仅 BTC/ETH 有 funding 会暴露身份）
             if not self.aliased and sym in self.funding:
                 end_ms = (d + 1) * DAY_MS - 1
                 lo_ms = end_ms - 3 * DAY_MS
                 rates = [float(r[1]) for r in self.funding[sym] if lo_ms < int(r[0]) <= end_ms]
                 if rates:
-                    add('funding_3d', round(sum(rates) / len(rates) * 100, 4), 48, ref='binance://funding')
+                    add('funding_3d', round(sum(rates) / len(rates) * 100, 4), feat_exp_h, ref='binance://funding')
         # 横截面风险调整动量排名（严格限定在当前可交易池 uni 内）
         if ram7_map:
             ranked_ram = sorted(ram7_map.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -300,27 +319,51 @@ class WorldData:
             for idx, (sym, _) in enumerate(ranked_ram, 1):
                 out.append(dict(id=f'cs_rank_ram7:{sym}:{day}', subject=sym, metric='cs_rank_ram7',
                                 value=f'{idx}/{n_ram}', source='world', ref='sim://klines',
-                                available=tick, expires=tick + 48))
+                                available=tick, expires=tick + feat_exp_h))
         # 全市场广度与横截面体制特征（供总仓位与市场状态判断）
         if ret7_map:
             r7_vals = list(ret7_map.values())
             breadth7 = round(100.0 * sum(1 for v in r7_vals if v > 0) / len(r7_vals), 1)
             out.append(dict(id=f'breadth_7d_pct:{day}', subject='MARKET', metric='breadth_7d_pct',
                             value=str(breadth7), source='world', ref='sim://klines',
-                            available=tick, expires=tick + 48))
+                            available=tick, expires=tick + feat_exp_h))
             out.append(dict(id=f'mkt_median_ret7d_pct:{day}', subject='MARKET', metric='mkt_median_ret7d_pct',
                             value=str(round(st.median(r7_vals), 2)), source='world', ref='sim://klines',
-                            available=tick, expires=tick + 48))
+                            available=tick, expires=tick + feat_exp_h))
             if len(r7_vals) >= 2:
                 out.append(dict(id=f'mkt_dispersion_7d_pct:{day}', subject='MARKET', metric='mkt_dispersion_7d_pct',
                                 value=str(round(st.stdev(r7_vals), 2)), source='world', ref='sim://klines',
-                                available=tick, expires=tick + 48))
+                                available=tick, expires=tick + feat_exp_h))
         if ret30_map:
             r30_vals = list(ret30_map.values())
             breadth30 = round(100.0 * sum(1 for v in r30_vals if v > 0) / len(r30_vals), 1)
             out.append(dict(id=f'breadth_30d_pct:{day}', subject='MARKET', metric='breadth_30d_pct',
                             value=str(breadth30), source='world', ref='sim://klines',
-                            available=tick, expires=tick + 48))
+                            available=tick, expires=tick + feat_exp_h))
+        # 全市场 30 日样本平均相关性（严格按公共交易日交集对齐，防局部停牌导致日期错位相关性暴跌）
+        corr_syms = sorted(ret_series_map)
+        if len(corr_syms) >= 2:
+            corrs = []
+            for i_c in range(len(corr_syms)):
+                di = ret_series_map[corr_syms[i_c]]
+                for j_c in range(i_c + 1, len(corr_syms)):
+                    dj = ret_series_map[corr_syms[j_c]]
+                    common = sorted(set(di) & set(dj))[-30:]
+                    if len(common) < 15:
+                        continue
+                    a_c = [di[k] for k in common]
+                    b_c = [dj[k] for k in common]
+                    ma, mb = st.mean(a_c), st.mean(b_c)
+                    num = sum((u - ma) * (v - mb) for u, v in zip(a_c, b_c))
+                    da = math.sqrt(sum((u - ma) ** 2 for u in a_c))
+                    db = math.sqrt(sum((v - mb) ** 2 for v in b_c))
+                    if da > 1e-12 and db > 1e-12:
+                        corrs.append(max(-0.5, min(0.99, num / (da * db))))
+            if corrs:
+                avg_c = round(max(0.0, min(0.95, st.mean(corrs))), 3)
+                out.append(dict(id=f'mkt_avg_corr_30d:{day}', subject='MARKET', metric='mkt_avg_corr_30d',
+                                value=str(avg_c), source='world', ref='sim://klines',
+                                available=tick, expires=tick + feat_exp_h))
         # 宏观（FRED 日度，从 macro_lag_days 起往前找最近一个可用交易日，防发布滞后前视）
         for k, series in self.macro.items():
             for back in range(self.macro_lag_days, self.macro_lag_days + 6):
@@ -365,7 +408,8 @@ class WorldData:
                 emitted_ids.add(fid)
                 out.append(dict(id=fid, subject=s, metric='news', value=title,
                                 source='world', ref=ref, available=tick, expires=tick + 72))
-            if not hits and MACRO_WORDS.search(title):
+            # 凡命中宏观关键词的新闻（无论是否同时提及池内标的）均同步挂 MARKET，消除宏观工单覆盖盲区
+            if MACRO_WORDS.search(title):
                 fid = f'macro:{day}:{h}'
                 if fid in emitted_ids:
                     continue

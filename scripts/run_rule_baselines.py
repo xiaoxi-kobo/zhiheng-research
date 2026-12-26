@@ -83,7 +83,9 @@ def load_ai_exposure(path: Path) -> dict[int, float]:
             if d.get('rejected'):
                 continue
             if d.get('action') == 'publish' and isinstance(d.get('target'), list):
-                expo[int(d['day'])] = sum(float(t['weight']) for t in d['target'])
+                # 兼容 strict_anon（day 为虚拟 0..N-1，真实 Unix 日记录在 sim_day）
+                real_day = d.get('sim_day') if isinstance(d.get('sim_day'), int) else d['day']
+                expo[int(real_day)] = sum(float(t['weight']) for t in d['target'])
     return expo
 
 
@@ -105,6 +107,9 @@ def main():
     if a.ai_decisions:
         ai_p = _resolve_path(a.ai_decisions)
         expo = load_ai_exposure(ai_p)
+        if expo and not any(a.start <= k < a.start + a.days for k in expo):
+            print(f'[run_rule_baselines] 警告: --ai-decisions 日期与模拟区间 [{a.start}, {a.start + a.days}) 零重叠，'
+                  f'请检查 --start 与决策文件是否匹配', file=sys.stderr)
     else:
         print('skip top7_exposure_matched: 无 --ai-decisions', flush=True)
 
